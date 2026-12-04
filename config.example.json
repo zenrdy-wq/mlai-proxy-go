@@ -1,0 +1,29 @@
+{
+  "host": "127.0.0.1",
+  "port": 8899,
+  "default_model": "pixis-opus",
+  "folder": "/root",
+  "bind_hosts": [
+    "127.0.0.1",
+    "172.18.0.1"
+  ],
+  "pool_strategy": "sticky",
+  "max_concurrent_streams": 256,
+  "pool": [
+    {
+      "id": "A",
+      "token_file": "/root/mlai-pool/A/.device-token",
+      "enabled": true
+    },
+    {
+      "id": "B",
+      "token_file": "/root/mlai-pool/B/.device-token",
+      "enabled": true
+    },
+    {
+      "id": "C",
+      "token_file": "/root/mlai-pool/C/.device-token",
+      "enabled": true
+    }
+  ]
+}

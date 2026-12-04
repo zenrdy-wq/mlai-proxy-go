@@ -1,0 +1,17 @@
+[Unit]
+Description=mlai-proxy — High-Performance OpenAI-Compatible Gateway for ML AI Code
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/mlai-proxy run --host 127.0.0.1 --port 8899
+Restart=always
+RestartSec=2
+TimeoutStopSec=25
+LimitNOFILE=65536
+Environment=MLAI_BUDGET_REFRESH_RATIO=0.9
+Environment=MLAI_USAGE_SYNC_INTERVAL=45s
+
+[Install]
+WantedBy=multi-user.target
