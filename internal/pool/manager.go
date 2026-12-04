@@ -219,7 +219,10 @@ func (m *Manager) EnsureAccountReady(acc config.PoolAccount) store.AccountState 
 	return st
 }
 
-// AccountCanMint checks disabled status, active cooldown, and daily start limit.
+// AccountCanMint checks disabled status, mint/daily cooldown, and daily start limit.
+// Note: transient "chat" cooldowns (e.g. a single upstream 500 or chat 429) deprioritize
+// an account during routing when healthier accounts exist, but MUST NOT block minting a
+// fresh run token when the active run reaches 90% or hits 402 billing_limit.
 func (m *Manager) AccountCanMint(acc config.PoolAccount) (bool, string, float64) {
 	st := m.EnsureAccountReady(acc)
 	if st.Disabled {
@@ -230,7 +233,11 @@ func (m *Manager) AccountCanMint(acc config.PoolAccount) (bool, string, float64)
 		return false, fmt.Sprintf("disabled (%s)", reason), 0
 	}
 	now := float64(time.Now().UnixNano()) / 1e9
-	if st.CooldownUntil > now {
+	kind := ""
+	if st.CooldownKind != nil {
+		kind = *st.CooldownKind
+	}
+	if st.CooldownUntil > now && kind != "chat" {
 		t := time.Unix(int64(st.CooldownUntil), 0).UTC()
 		return false, fmt.Sprintf("cooldown until %s UTC", t.Format("15:04")), st.CooldownUntil
 	}
@@ -414,6 +421,13 @@ func (m *Manager) GetToken(ctx context.Context, acc config.PoolAccount, folder, 
 						return entry, nil
 					}
 				} else if !force {
+					// Fast-fail BEFORE sync_usage / logging if account cannot mint anyway (e.g. 100/100 starts).
+					if can, why, until := m.AccountCanMint(acc); !can {
+						return store.TokenEntry{}, &PoolBlocked{
+							Message: fmt.Sprintf("account %s: %s", aid, why),
+							Until:   until,
+						}
+					}
 					// Near budget: verify against upstream status before minting (unless just synced <5s ago).
 					if now-entry.UsageChecked > 5.0 {
 						if synced, err := m.SyncUsage(m.baseCtx, entry); err == nil {
@@ -591,13 +605,17 @@ func (m *Manager) TouchLastOK(aid string) {
 }
 
 func (m *Manager) SetShortCooldown(aid string, seconds int, errMsg string) {
+	m.setKindCooldown(aid, seconds, "chat", errMsg)
+}
+
+func (m *Manager) setKindCooldown(aid string, seconds int, kind, errMsg string) {
 	until := float64(time.Now().UnixNano())/1e9 + float64(seconds)
-	kept, eff := m.store.SetCooldown(aid, until, "short", errMsg)
+	kept, eff := m.store.SetCooldown(aid, until, kind, errMsg)
 	ts := time.Unix(int64(eff), 0).Format("2006-01-02 15:04")
 	if kept {
 		log.Printf("pool: %s keeps longer cooldown until %s (%s)", aid, ts, errMsg)
 	} else {
-		log.Printf("pool: %s cooldown until %s (%s)", aid, ts, errMsg)
+		log.Printf("pool: %s %s-cooldown %ds until %s (%s)", aid, kind, seconds, ts, errMsg)
 	}
 }
 
@@ -622,9 +640,10 @@ func (m *Manager) HandleMintError(acc config.PoolAccount, exc *upstream.MintErro
 		log.Printf("pool: account %s disabled (%s)", aid, exc.Code)
 	case "workspace_other_owner":
 		m.store.ClearProject(aid, m.cfg.Folder)
-		m.SetShortCooldown(aid, 0, exc.Message)
+		m.setKindCooldown(aid, 0, "mint", exc.Message)
 	default:
-		m.SetShortCooldown(aid, config.ShortCooldownSec, exc.Message)
+		// Short 20s mint backoff on transient /api/laptop failures (prevents mint spam without 60s blackout).
+		m.setKindCooldown(aid, 20, "mint", exc.Message)
 	}
 }
 
@@ -639,9 +658,15 @@ func (m *Manager) HandleHTTPError(acc config.PoolAccount, info upstream.ErrorInf
 		m.store.DisableAccount(aid, m.DeviceTokenHash(acc), info.Msg)
 		log.Printf("pool: account %s disabled (%s)", aid, info.Code)
 	case info.Status == 429:
-		m.SetShortCooldown(aid, config.RateCooldownSec, info.Msg)
+		// Chat rate limit: deprioritize for 30s (failover if other accounts exist), but do NOT block minting.
+		m.setKindCooldown(aid, config.RateCooldownSec, "chat", info.Msg)
 	default:
-		m.SetShortCooldown(aid, config.ShortCooldownSec, info.Msg)
+		// Single transient 5xx on chat: brief 15s routing deprioritization, never blocks minting!
+		msg := info.Msg
+		if msg == "" {
+			msg = fmt.Sprintf("upstream HTTP %d", info.Status)
+		}
+		m.setKindCooldown(aid, 15, "chat", msg)
 	}
 }
 

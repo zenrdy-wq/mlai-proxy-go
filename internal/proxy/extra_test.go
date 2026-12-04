@@ -304,3 +304,70 @@ func TestSpreadStrategyBalancesInFlight(t *testing.T) {
 		t.Fatalf("expected spread strategy to use both A and B, got A=%d B=%d", hitsA.Load(), hitsB.Load())
 	}
 }
+
+func TestTransientChat500DoesNotBlockMintingOn402(t *testing.T) {
+	var runSeq atomic.Int32
+	var chatSeq atomic.Int32
+	var mockURL string
+
+	te := setupTestEnv(t, []string{"A", "C"}, "sticky", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/laptop":
+			n := runSeq.Add(1)
+			tok := makeFakeToken("mlrun", time.Now().Add(12*time.Hour), 40000000, fmt.Sprintf("c-%d", n))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":   tok,
+				"runId":   fmt.Sprintf("run-c-%d", n),
+				"budget":  40000000,
+				"gateway": mockURL + "/api/model/v1",
+			})
+		case "/api/model/v1/chat/completions":
+			c := chatSeq.Add(1)
+			switch c {
+			case 1:
+				// Transient upstream 500 on chat -> sets short "chat" cooldown on C
+				w.WriteHeader(500)
+			case 2:
+				// Immediately next request hits 402 billing_limit on old run token
+				w.WriteHeader(402)
+				_, _ = w.Write([]byte(`{"error":{"code":"billing_limit","message":"plan allowance used up"}}`))
+			default:
+				// Retry with freshly minted token succeeds!
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": "ok", "model": "mlai-code"})
+			}
+		}
+	})
+	mockURL = te.mockTS.URL
+
+	// A is exhausted at 100/100 starts (just like live incident).
+	te.store.MarkDailyLimitHit("A", 100, "daily limit")
+
+	// Req 1: C mints run-c-1, gets transient 500 -> short "chat" cooldown.
+	r1, err := te.postChat(context.Background(), map[string]any{
+		"model":    "mlai-code",
+		"messages": []any{map[string]any{"role": "user", "content": "req1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Body.Close()
+
+	// Req 2 (immediately while C is in "chat" cooldown): hits 402 billing_limit ->
+	// C MUST STILL be allowed to mint run-c-2 and serve 200 OK instead of 429 pool_exhausted!
+	r2, err := te.postChat(context.Background(), map[string]any{
+		"model":    "mlai-code",
+		"messages": []any{map[string]any{"role": "user", "content": "req2"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r2.Body.Close()
+	if r2.StatusCode != 200 {
+		b, _ := io.ReadAll(r2.Body)
+		t.Fatalf("expected 200 after minting past transient chat-500 cooldown, got %d: %s", r2.StatusCode, string(b))
+	}
+	if runSeq.Load() != 2 {
+		t.Fatalf("expected 2 mints on C, got %d", runSeq.Load())
+	}
+}

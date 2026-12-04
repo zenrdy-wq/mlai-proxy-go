@@ -463,12 +463,14 @@ func (s *Store) IncrementStarts(aid string) int {
 	return starts
 }
 
-// TouchLastOK updates last_ok throttled to at most once every 30s per account.
+// TouchLastOK updates last_ok throttled to at most once every 30s per account,
+// and immediately clears transient "chat" cooldowns once the account proves healthy again.
 func (s *Store) TouchLastOK(aid string) {
 	now := nowFloat()
 	s.mu.RLock()
 	st, ok := s.state[aid]
-	if ok && st != nil && st.LastOK != nil && now-*st.LastOK <= 30.0 && st.LastError == nil {
+	hasChatCool := ok && st != nil && st.CooldownUntil > now && st.CooldownKind != nil && *st.CooldownKind == "chat"
+	if ok && st != nil && !hasChatCool && st.LastOK != nil && now-*st.LastOK <= 30.0 && st.LastError == nil {
 		s.mu.RUnlock()
 		return
 	}
@@ -476,6 +478,11 @@ func (s *Store) TouchLastOK(aid string) {
 
 	s.mu.Lock()
 	st = s.ensureAccountStateLocked(aid)
+	if st.CooldownKind != nil && *st.CooldownKind == "chat" {
+		st.CooldownUntil = 0
+		st.CooldownKind = nil
+		s.stateDirty = true
+	}
 	if st.LastOK == nil || now-*st.LastOK > 30.0 || st.LastError != nil {
 		st.LastOK = f64Ptr(now)
 		st.LastError = nil
